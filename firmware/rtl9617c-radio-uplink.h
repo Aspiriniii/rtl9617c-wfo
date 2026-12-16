@@ -580,10 +580,14 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 	u32 buffer_dma = addresses[id];
 	u8 *buffer = uncached(buffer_dma);
 	u32 wd = *(u32 *)(buffer + 4), type = (wd >> 24) & 15;
+	u32 band = !!(wd & BIT(22)), ppdu_cnt = (*(u32 *)(buffer + 8) >> 4) & 7;
+	u32 *mgmt_state = (void *)(memory + RTL_AX_RX_PENDING_MGMT);
+	u32 pending = mgmt_state[band];
+	u32 mgmt_force = pending == (RTL_AX_RX_PENDING_MGMT_VALID | ppdu_cnt);
 	u32 physts_skip = 0;
 	if (type == 1 && !software_only && mailbox[88] && mailbox[93]) {
-		physts_skip = 1;
-		if ((wd & BIT(23)) && ((mailbox[94] - mailbox[95]) & 255) < 192) {
+		physts_skip = !mgmt_force;
+		if (!mgmt_force && (wd & BIT(23)) && ((mailbox[94] - mailbox[95]) & 255) < 192) {
 			u32 bytes = wd & 0x3fff;
 			u32 offset = 4 + (wd & BIT(31) ? 32 : 16) +
 				((wd >> 14) & 3) * 2 + ((wd >> 28) & 7) * 16;
@@ -615,7 +619,11 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 	*(u32 *)(memory + RX_STATUS + read * 4) = owner;
 	if (!owner) {
 		u32 producer = mailbox[94];
-		if (((producer + 1) & 255) == mailbox[95]) return 0;
+		if (((producer + 1) & 255) == mailbox[95]) {
+			if (type == 1 && mgmt_force)
+				mgmt_state[RTL_AX_RX_PENDING_MGMT_SLOTS + RTL_AX_RX_MGMT_STAT_RING_WAIT]++;
+			return 0;
+		}
 		/* The ARM exception handler synchronizes PN/SN before dispatch. */
 		rx_uplink_publish(mailbox, batch);
 		u32 stateful = rx_needs_arm_barrier(buffer, wd);
@@ -624,6 +632,21 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 		mailbox[94] = (producer + 1) & 255;
 		if (stateful) mailbox[RTL_AX_RX_ARM_BARRIER] = 1;
 		if (producer == mailbox[95]) pe_event(mailbox);
+		if (!type) {
+			if (pending && (pending & 7) != ppdu_cnt) {
+				mgmt_state[band] = 0;
+				mgmt_state[RTL_AX_RX_PENDING_MGMT_SLOTS + RTL_AX_RX_MGMT_STAT_WIFI_CLEAR]++;
+			}
+			if ((wd & BIT(31)) && (*(u32 *)buffer & 0x3fff) >= 36 &&
+			    !(*(u32 *)(buffer + 20) & 3))
+				mgmt_state[band] = RTL_AX_RX_PENDING_MGMT_VALID | ppdu_cnt;
+		} else if (type == 1) {
+			if (pending)
+				mgmt_state[RTL_AX_RX_PENDING_MGMT_SLOTS + !mgmt_force]++;
+			mgmt_state[band] = 0;
+		}
+	} else if (type == 1 && pending && !mgmt_force) {
+		mgmt_state[RTL_AX_RX_PENDING_MGMT_SLOTS + RTL_AX_RX_MGMT_STAT_MISMATCH]++;
 	}
 	/* The next capture turn may recycle payloads behind this cursor. */
 advance:

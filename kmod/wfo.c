@@ -1413,6 +1413,8 @@ static int wfo_rx_context_start(struct wfo_pe *pe)
 	}
 	memset(pe->rx.memory + RTL_AX_RX_WORK_STATUS, 0, 0x800);
 	memset(pe->rx.memory + RTL_AX_RX_REORDER_SEARCH, 0, 12);
+	memset(pe->rx.memory + RTL_AX_RX_PENDING_MGMT, 0,
+	       RTL_AX_RX_MGMT_STATE_BYTES);
 	for (i = RTL_AX_RX_WORK_WRITE; i <= RTL_AX_RX_WORK_READ; i++)
 		put_unaligned_le32(0, mailbox + i * 4);
 	for (i = 0; i < 2; i++) {
@@ -2413,6 +2415,8 @@ static int wfo_rx_context_stop(struct wfo_pe *pe)
 		wfo_rx_work_drain(pe);
 	wfo_uplink_sync(pe);
 	wfo_rx_work_recycle(pe);
+	memset(pe->rx.memory + RTL_AX_RX_PENDING_MGMT, 0,
+	       RTL_AX_RX_MGMT_STATE_BYTES);
 
 	for (i = 0; i < WFO_PE_RX_ENTRIES; i++)
 		pe->rx_slot_ids[i] = get_unaligned_le32(pe->rx.memory +
@@ -4833,6 +4837,17 @@ static int wfo_status_show(void *wfo_ctx, struct seq_file *m)
 			   pe_rx_mb_read(pe, 111 * 4),
 			   pe_rx_mb_read(pe, 113 * 4),
 			   pe_rx_mb_read(pe, 121 * 4));
+		seq_printf(m, "pe0_mgmt: pending=%02x/%02x forced=%u mismatch=%u wifi_clear=%u ring_wait=%u\n",
+			   get_unaligned_le32(pe->rx.memory + RTL_AX_RX_PENDING_MGMT),
+			   get_unaligned_le32(pe->rx.memory + RTL_AX_RX_PENDING_MGMT + 4),
+			   get_unaligned_le32(pe->rx.memory + RTL_AX_RX_MGMT_STATS +
+					      RTL_AX_RX_MGMT_STAT_FORCED * 4),
+			   get_unaligned_le32(pe->rx.memory + RTL_AX_RX_MGMT_STATS +
+					      RTL_AX_RX_MGMT_STAT_MISMATCH * 4),
+			   get_unaligned_le32(pe->rx.memory + RTL_AX_RX_MGMT_STATS +
+					      RTL_AX_RX_MGMT_STAT_WIFI_CLEAR * 4),
+			   get_unaligned_le32(pe->rx.memory + RTL_AX_RX_MGMT_STATS +
+					      RTL_AX_RX_MGMT_STAT_RING_WAIT * 4));
 		seq_printf(m, "pe0_fault: cause=%08x epc=%08x badvaddr=%08x\n",
 			   pe_rx_mb_read(pe, 20), pe_rx_mb_read(pe, 24),
 			   pe_rx_mb_read(pe, 28));
