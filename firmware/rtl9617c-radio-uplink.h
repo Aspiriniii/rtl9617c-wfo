@@ -463,21 +463,6 @@ static inline u32 __attribute__((always_inline)) rx_reorder(
 		 (mailbox[2] == 0xb2000000 ? 16000 : 4000));
 }
 
-static void __attribute__((section(".text.pe_rxq"), noinline, minsize)) rx_mgmt_wifi(
-	u32 *state, const u8 *buffer, u32 wd)
-{
-	u32 band = !!(wd & BIT(22)), ppdu_cnt = (*(u32 *)(buffer + 8) >> 4) & 7;
-	u32 pending = state[band];
-
-	if (pending && (pending & 7) != ppdu_cnt) {
-		state[band] = 0;
-		state[RTL_AX_RX_PENDING_MGMT_SLOTS + RTL_AX_RX_MGMT_STAT_WIFI_CLEAR]++;
-	}
-	if ((wd & BIT(31)) && (*(u32 *)buffer & 0x3fff) >= 36 &&
-	    !(*(u32 *)(buffer + 20) & 3))
-		state[band] = RTL_AX_RX_PENDING_MGMT_VALID | ppdu_cnt;
-}
-
 static void __attribute__((noinline, minsize)) rx_status_poll(volatile u32 *mailbox)
 {
 	volatile u32 *bar = (void *)mailbox[2];
@@ -595,36 +580,33 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 	u32 buffer_dma = addresses[id];
 	u8 *buffer = uncached(buffer_dma);
 	u32 wd = *(u32 *)(buffer + 4), type = (wd >> 24) & 15;
+	u32 band = !!(wd & BIT(22)), ppdu_cnt = (*(u32 *)(buffer + 8) >> 4) & 7;
 	u32 *mgmt_state = (void *)(memory + RTL_AX_RX_PENDING_MGMT);
-	u32 band, ppdu_cnt, pending, mgmt_force = 0, physts_skip = 0;
-	if (type == 1) {
-		band = !!(wd & BIT(22));
-		ppdu_cnt = (*(u32 *)(buffer + 8) >> 4) & 7;
-		pending = mgmt_state[band];
-		mgmt_force = pending == (RTL_AX_RX_PENDING_MGMT_VALID | ppdu_cnt);
-		if (!software_only && mailbox[88] && mailbox[93]) {
-			physts_skip = !mgmt_force;
-			if (!mgmt_force && (wd & BIT(23)) && ((mailbox[94] - mailbox[95]) & 255) < 192) {
-				u32 bytes = wd & 0x3fff;
-				u32 offset = 4 + (wd & BIT(31) ? 32 : 16) +
-					((wd >> 14) & 3) * 2 + ((wd >> 28) & 7) * 16;
-				if (bytes >= 12 && offset + bytes <= (*(u32 *)buffer & 0x3fff)) {
-					u32 macid = (buffer[offset] & 15) && (buffer[offset + 8] & 1) &&
-						buffer[offset + 9] < 128 ? buffer[offset + 9] : 0;
-					u32 now = *(volatile u32 *)(mailbox[2] + 0xc438) | 1;
-					u32 phy_offset = 0, user = 0;
-					int ra = rtl_ax_ppdu_ra_layout(buffer + offset, bytes,
-						*(u32 *)(buffer + 8) & 15,
-						!!(*(u32 *)(buffer + 16) & BIT(0)), &phy_offset, &user) > 0;
-					int cfo = ra && (buffer[offset + phy_offset + 8] & 31) == 1 &&
-						(user & BIT(1)) && !(user & BIT(4));
-					u32 *last = (void *)(memory + RTL_AX_RX_PHYSTS_QUALIFIED_TSF +
-						macid * RTL_AX_RX_PHYSTS_CLOCKS * sizeof(u32));
+	u32 pending = mgmt_state[band];
+	u32 mgmt_force = pending == (RTL_AX_RX_PENDING_MGMT_VALID | ppdu_cnt);
+	u32 physts_skip = 0;
+	if (type == 1 && !software_only && mailbox[88] && mailbox[93]) {
+		physts_skip = !mgmt_force;
+		if (!mgmt_force && (wd & BIT(23)) && ((mailbox[94] - mailbox[95]) & 255) < 192) {
+			u32 bytes = wd & 0x3fff;
+			u32 offset = 4 + (wd & BIT(31) ? 32 : 16) +
+				((wd >> 14) & 3) * 2 + ((wd >> 28) & 7) * 16;
+			if (bytes >= 12 && offset + bytes <= (*(u32 *)buffer & 0x3fff)) {
+				u32 macid = (buffer[offset] & 15) && (buffer[offset + 8] & 1) &&
+					buffer[offset + 9] < 128 ? buffer[offset + 9] : 0;
+				u32 now = *(volatile u32 *)(mailbox[2] + 0xc438) | 1;
+				u32 phy_offset = 0, user = 0;
+				int ra = rtl_ax_ppdu_ra_layout(buffer + offset, bytes,
+					*(u32 *)(buffer + 8) & 15,
+					!!(*(u32 *)(buffer + 16) & BIT(0)), &phy_offset, &user) > 0;
+				int cfo = ra && (buffer[offset + phy_offset + 8] & 31) == 1 &&
+					(user & BIT(1)) && !(user & BIT(4));
+				u32 *last = (void *)(memory + RTL_AX_RX_PHYSTS_QUALIFIED_TSF +
+					macid * RTL_AX_RX_PHYSTS_CLOCKS * sizeof(u32));
 
-					/* Occupancy <192 reserves room before any clock advances. */
-					if (rtl_ax_physts_admit(last, now, ra, cfo))
-						physts_skip = 0;
-				}
+				/* Occupancy <192 reserves room before any clock advances. */
+				if (rtl_ax_physts_admit(last, now, ra, cfo))
+					physts_skip = 0;
 			}
 		}
 	}
@@ -651,7 +633,13 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 		if (stateful) mailbox[RTL_AX_RX_ARM_BARRIER] = 1;
 		if (producer == mailbox[95]) pe_event(mailbox);
 		if (!type) {
-			rx_mgmt_wifi(mgmt_state, buffer, wd);
+			if (pending && (pending & 7) != ppdu_cnt) {
+				mgmt_state[band] = 0;
+				mgmt_state[RTL_AX_RX_PENDING_MGMT_SLOTS + RTL_AX_RX_MGMT_STAT_WIFI_CLEAR]++;
+			}
+			if ((wd & BIT(31)) && (*(u32 *)buffer & 0x3fff) >= 36 &&
+			    !(*(u32 *)(buffer + 20) & 3))
+				mgmt_state[band] = RTL_AX_RX_PENDING_MGMT_VALID | ppdu_cnt;
 		} else if (type == 1) {
 			if (pending)
 				mgmt_state[RTL_AX_RX_PENDING_MGMT_SLOTS + !mgmt_force]++;
